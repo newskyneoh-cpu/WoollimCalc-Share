@@ -312,6 +312,35 @@ html[data-wide] .cols{
   font-size:12.5px; font-weight:700; line-height:1.5;
 }
 
+.itemsort{
+  display:flex; gap:4px;
+  margin:0 0 10px; padding:4px;
+  background:var(--card); border-radius:999px;
+}
+.isortbtn{
+  flex:1; min-width:0; min-height:44px; padding:0 2px; border-radius:999px;
+  font-size:13px; font-weight:600; color:var(--quiet); white-space:nowrap;
+  letter-spacing:-0.01em;
+  display:inline-flex; align-items:center; justify-content:center;
+  transition:transform 120ms ease-out, background 140ms ease-out, color 140ms ease-out;
+}
+.isortbtn:active{ transform:scale(.97); }
+.isortbtn.active{ background:var(--key); color:var(--on-key); }
+html[data-wide] .itemsort{ max-width:560px; }
+@media (max-width:349px){ .isortbtn{ font-size:11.5px; } }
+.itemgroup{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  padding:4px 6px 0;
+}
+.ig-name{ font-size:13px; font-weight:700; color:var(--text); }
+.ig-count{ font-size:12px; font-weight:600; color:var(--quiet); }
+.pickbadge{
+  display:inline-block; padding:1px 7px;
+  border-radius:999px; background:var(--fill);
+  font-size:11.5px; font-weight:600; color:var(--quiet); line-height:1.45;
+  white-space:nowrap;
+}
+
 .list{ display:flex; flex-direction:column; gap:10px; }
 .item{
   display:flex; align-items:flex-start; gap:10px;
@@ -942,6 +971,12 @@ html[data-wide] .cartcol{
 <main class="cols">
   <section class="listcol" id="paneList" aria-label="품목 목록">
     <div class="countbar" id="countBar"></div>
+    <div class="itemsort" id="itemSort" role="group" aria-label="품목 정렬">
+      <button type="button" class="isortbtn active" data-sort="reg" aria-pressed="true">등록순</button>
+      <button type="button" class="isortbtn" data-sort="pick" aria-pressed="false">자주 담은 순</button>
+      <button type="button" class="isortbtn" data-sort="name" aria-pressed="false">가나다순</button>
+      <button type="button" class="isortbtn" data-sort="cat" aria-pressed="false">종류별</button>
+    </div>
     <div class="list" id="list"></div>
     <div class="empty" id="empty" hidden>
       <div class="empty-title">검색 결과가 없습니다</div>
@@ -1221,6 +1256,112 @@ function syncCartSortUI(){
     btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 }
+/* 품목 검색 탭 정렬: reg(등록순) | pick(자주 담은 순) | name(가나다순) | cat(종류별).
+   누적 담기 횟수는 품목코드별 개별 키(ullim.pick.<code>)에 담기/+ 때만 +1 기록한다.
+   정렬 선택 저장 시점: 사용자가 정렬 버튼을 누를 때만 (로드 때 덮어쓰지 않음). */
+var ITEM_SORT_KEY = 'ullim.itemsort';
+var ITEM_SORT_PERSIST = 'local';   /* local = localStorage(웹) / session = sessionStorage(미니앱, 기기별) */
+var PICK_PREFIX = 'ullim.pick.';
+var itemSort = 'reg';
+var pickCounts = {};
+function itemSortStorage(){
+  try{ return ITEM_SORT_PERSIST === 'session' ? window.sessionStorage : window.localStorage; }catch(e){ return null; }
+}
+function normItemSort(v){ return (v === 'pick' || v === 'name' || v === 'cat') ? v : 'reg'; }
+function loadItemSort(){
+  try{ var st = itemSortStorage(); return st ? normItemSort(st.getItem(ITEM_SORT_KEY)) : 'reg'; }catch(e){ return 'reg'; }
+}
+function saveItemSort(){
+  try{ var st = itemSortStorage(); if(st) st.setItem(ITEM_SORT_KEY, itemSort); }catch(e){}
+}
+function loadPickCounts(){
+  pickCounts = {};
+  var seen = 0;
+  try{
+    for(var i = 0; i < localStorage.length; i++){
+      var k = localStorage.key(i);
+      if(k == null) continue;
+      seen += 1;
+      if(k.indexOf(PICK_PREFIX) === 0){
+        var n = parseInt(localStorage.getItem(k), 10);
+        if(n > 0) pickCounts[k.slice(PICK_PREFIX.length)] = n > 9999 ? 9999 : n;
+      }
+    }
+  }catch(e){ seen = 0; }
+  if(seen === 0){
+    /* 저장소 열거가 안 되는 환경: 품목코드별로 직접 조회 */
+    for(var j = 0; j < ITEMS.length; j++){
+      try{
+        var v = localStorage.getItem(PICK_PREFIX + ITEMS[j].code);
+        if(v != null){
+          var m = parseInt(v, 10);
+          if(m > 0) pickCounts[ITEMS[j].code] = m > 9999 ? 9999 : m;
+        }
+      }catch(e2){ break; }
+    }
+  }
+}
+function bumpPickCount(code){
+  if(!code) return;
+  var n = (pickCounts[code] || 0) + 1;
+  if(n > 9999) n = 9999;
+  pickCounts[code] = n;
+  try{ localStorage.setItem(PICK_PREFIX + code, String(n)); }catch(e){}
+}
+function itemCodeCompare(a, b){ return a < b ? -1 : a > b ? 1 : 0; }
+var _regOrderRef = null, _regOrderMap = null;
+function regOrderOf(code){
+  if(_regOrderRef !== ITEMS || !_regOrderMap){
+    _regOrderMap = new Map();
+    for(var i = 0; i < ITEMS.length; i++) _regOrderMap.set(ITEMS[i].code, i);
+    _regOrderRef = ITEMS;
+  }
+  var idx = _regOrderMap.get(code);
+  return idx == null ? ITEMS.length : idx;
+}
+function sortItems(arr){
+  if(itemSort === 'reg' || !arr || arr.length < 2) return arr;
+  var out = arr.slice();
+  if(itemSort === 'pick'){
+    out.sort(function(a, b){
+      var d = (pickCounts[b.code] || 0) - (pickCounts[a.code] || 0);
+      if(d) return d;
+      return regOrderOf(a.code) - regOrderOf(b.code);
+    });
+  } else if(itemSort === 'name'){
+    out.sort(function(a, b){
+      return String(a.name || '').localeCompare(String(b.name || ''), 'ko') ||
+             String(a.model || '').localeCompare(String(b.model || ''), 'ko') ||
+             itemCodeCompare(a.code, b.code);
+    });
+  } else if(itemSort === 'cat'){
+    out.sort(function(a, b){
+      return String(a.cat || '').localeCompare(String(b.cat || ''), 'ko') ||
+             String(a.name || '').localeCompare(String(b.name || ''), 'ko') ||
+             String(a.model || '').localeCompare(String(b.model || ''), 'ko') ||
+             itemCodeCompare(a.code, b.code);
+    });
+  }
+  return out;
+}
+function itemSortCatCounts(arr){
+  var m = {};
+  for(var i = 0; i < arr.length; i++){
+    var c = arr[i].cat || '';
+    m[c] = (m[c] || 0) + 1;
+  }
+  return m;
+}
+function syncItemSortUI(){
+  if(!itemSortEl) return;
+  var btns = itemSortEl.querySelectorAll('.isortbtn');
+  for(var i = 0; i < btns.length; i++){
+    var on = btns[i].getAttribute('data-sort') === itemSort;
+    btns[i].classList.toggle('active', on);
+    btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+}
+
 var vatIncluded = false;
 var discRate = 0;         // 전체 할인율 (%)
 var excluded = new Set();      // 제외한 카테고리
@@ -1419,6 +1560,7 @@ var headEl = document.getElementById('head');
 var brandSubEl = document.getElementById('brandSub');
 var syncBadgeEl = document.getElementById('syncBadge');
 var listEl = document.getElementById('list');
+var itemSortEl = document.getElementById('itemSort');
 var cartListEl = document.getElementById('cartlist');
 var cartSortEl = document.getElementById('cartSort');
 var qEl = document.getElementById('q');
@@ -1526,7 +1668,7 @@ function applyFilters(scrollTop){
       if(catMatches(base[k])) res.push(base[k]);
     }
   }
-  state.results = res;
+  state.results = sortItems(res);
   state.shown = 0;
   listEl.innerHTML = '';
 
@@ -1959,6 +2101,13 @@ function addBtnHTML(code){
   return '<svg class="glyph" aria-hidden="true"><use href="#glyph-plus"></use></svg><span>담기</span>';
 }
 
+function pickBadgeHTML(code){
+  if(itemSort !== 'pick') return '';
+  var n = pickCounts[code] || 0;
+  if(n < 1) return '';
+  return '<span class="pickbadge" data-pick="' + n + '">담음 ' + fmt(n) + '회</span>';
+}
+
 function itemHTML(it){
   var priceHTML;
   if(it.price != null){
@@ -1976,7 +2125,7 @@ function itemHTML(it){
 
   return '<article class="item" data-code="' + esc(it.code) + '">' +
     '<div class="item-main">' +
-      '<div class="ihead"><span class="icode">' + esc(it.code) + '</span><span class="sep">·</span><span>' + esc(it.cat) + '</span></div>' +
+      '<div class="ihead"><span class="icode">' + esc(it.code) + '</span><span class="sep">·</span><span>' + esc(it.cat) + '</span>' + pickBadgeHTML(it.code) + '</div>' +
       '<h3 class="iname">' + esc(it.name) + '</h3>' +
       '<div class="imodel">' +
         '<span class="mmodel">' + esc(it.model) + '</span>' +
@@ -2018,7 +2167,17 @@ function appendPage(){
   if(state.shown >= res.length) return;
   var end = Math.min(state.shown + PAGE, res.length);
   var html = '';
-  for(var i = state.shown; i < end; i++) html += itemHTML(res[i]);
+  var catCountsMap = itemSort === 'cat' ? itemSortCatCounts(res) : null;
+  for(var i = state.shown; i < end; i++){
+    if(catCountsMap){
+      var ck = res[i].cat || '';
+      var prevCat = i > 0 ? (res[i - 1].cat || '') : null;
+      if(ck !== prevCat){
+        html += '<div class="itemgroup" data-sortgroup="cat"><span class="ig-name">' + esc(ck || '기타') + '</span><span class="ig-count">' + fmt(catCountsMap[ck]) + '개</span></div>';
+      }
+    }
+    html += itemHTML(res[i]);
+  }
   state.shown = end;
   listEl.insertAdjacentHTML('beforeend', html);
   decorateNotes(listEl);
@@ -2045,6 +2204,24 @@ function refreshVisibleAddButtons(){
     btn.classList.toggle('in', !!line);
     btn.innerHTML = addBtnHTML(code);
     btn.setAttribute('aria-label', (it ? it.name + ' ' : '') + (line ? '담김 ' + line.qty + '개, 한 번 더 누르면 수량 추가' : '견적에 담기'));
+  }
+  refreshVisiblePickBadges();
+}
+
+function refreshVisiblePickBadges(){
+  if(itemSort !== 'pick') return;
+  var cards = listEl.querySelectorAll('.item');
+  for(var i = 0; i < cards.length; i++){
+    var card = cards[i];
+    var code = card.getAttribute('data-code');
+    var n = pickCounts[code] || 0;
+    var head = card.querySelector('.ihead');
+    if(!head) continue;
+    var b = head.querySelector('.pickbadge');
+    if(n < 1){ if(b && b.parentNode) b.parentNode.removeChild(b); continue; }
+    if(!b){ b = document.createElement('span'); b.className = 'pickbadge'; head.appendChild(b); }
+    b.setAttribute('data-pick', String(n));
+    b.textContent = '담음 ' + fmt(n) + '회';
   }
 }
 
@@ -2259,6 +2436,7 @@ function addToCart(code, btnEl){
     cart.set(code, { qty: 1, price: it.price != null ? it.price : 0, rate: 0 });
   }
   saveLine(code);
+  bumpPickCount(code);
   renderCart();
   if(btnEl){
     btnEl.classList.remove('pop');
@@ -2954,6 +3132,19 @@ resetFEl.addEventListener('click', resetAll);
 document.getElementById('emptyReset').addEventListener('click', resetAll);
 moreBtnEl.addEventListener('click', appendPage);
 
+if(itemSortEl){
+  itemSortEl.addEventListener('click', function(e){
+    var btn = e.target.closest ? e.target.closest('.isortbtn') : null;
+    if(!btn) return;
+    var m = normItemSort(btn.getAttribute('data-sort'));
+    if(m === itemSort) return;
+    itemSort = m;
+    saveItemSort();
+    syncItemSortUI();
+    applyFilters(true);
+  });
+}
+
 listEl.addEventListener('click', function(e){
   var addBtn = e.target.closest ? e.target.closest('.addbtn') : null;
   if(addBtn){
@@ -2982,6 +3173,7 @@ cartListEl.addEventListener('click', function(e){
   if(act === 'inc'){
     if(line.qty < 9999) line.qty += 1;
     saveLine(code);
+    bumpPickCount(code);
     renderCart();
   } else if(act === 'dec'){
     if(line.qty > 1){ line.qty -= 1; saveLine(code); renderCart(); }
@@ -3344,11 +3536,14 @@ buildCatList();
 loadSavedQuotes();
 loadCart();
 cartSort = loadCartSort();
+itemSort = loadItemSort();
+loadPickCounts();
 syncVat();
 syncCatUI();
 syncMakerUI();
 syncDiscUI();
 renderCart();
+syncItemSortUI();
 syncBrandSub();
 applyFilters(false);
 setHeadH();
@@ -3359,7 +3554,7 @@ updateSyncUI();
 <script>
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function() {
-    navigator.serviceWorker.register('./sw.js?v=3').catch(function(){});
+    navigator.serviceWorker.register('./sw.js?v=4').catch(function(){});
   });
 }
 </script>
