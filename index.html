@@ -558,7 +558,25 @@ html[data-wide] .cols{
 .cc-btns{ display:flex; gap:6px; flex:none; }
 
 .cartlist{ display:flex; flex-direction:column; gap:10px; margin-top:10px; }
-.carthead[hidden] + .clearconfirm[hidden] + .cartlist{ margin-top:12px; }
+.carthead[hidden] + .clearconfirm[hidden] + .cartsort[hidden] + .cartlist{ margin-top:12px; }
+.cartsort{
+  display:flex; gap:4px;
+  margin-top:10px; padding:4px;
+  background:var(--card); border-radius:999px;
+}
+.sortbtn{
+  flex:1; min-width:0; min-height:44px; border-radius:999px;
+  font-size:13.5px; font-weight:600; color:var(--quiet);
+  transition:transform 120ms ease-out, background 140ms ease-out, color 140ms ease-out;
+}
+.sortbtn:active{ transform:scale(.97); }
+.sortbtn.active{ background:var(--key); color:var(--on-key); }
+.cartgroup{
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  padding:4px 6px 0;
+}
+.cg-name{ font-size:13px; font-weight:700; color:var(--text); }
+.cg-count{ font-size:12px; font-weight:600; color:var(--quiet); }
 .cartempty{
   background:var(--card);
   border-radius:20px;
@@ -1011,6 +1029,12 @@ html[data-wide] .cartcol{
       </div>
     </div>
 
+    <div class="cartsort" id="cartSort" role="group" aria-label="담기 리스트 정렬" hidden>
+      <button type="button" class="sortbtn active" data-sort="added" aria-pressed="true">누적순</button>
+      <button type="button" class="sortbtn" data-sort="name" aria-pressed="false">가나다순</button>
+      <button type="button" class="sortbtn" data-sort="cat" aria-pressed="false">종류별</button>
+    </div>
+
     <div class="cartlist" id="cartlist"></div>
 
     <div class="actions">
@@ -1141,6 +1165,62 @@ var saveNoticeText = '';
 var saveNoticeKind = '';
 var saveNoticeTimer = null;
 var cart = new Map();     // code -> { qty, price, rate }
+/* 담기 리스트 정렬: added(누적순) | name(가나다순) | cat(종류별).
+   정렬은 화면 표시 순서만 바꾸고 cart(Map)의 원래 담은 순서는 건드리지 않는다.
+   저장 시점: 사용자가 정렬 버튼을 누를 때만 (로드 때 덮어쓰지 않음). */
+var CART_SORT_KEY = 'ullim.cartsort';
+var CART_SORT_PERSIST = 'local';   /* local = localStorage(웹) / session = sessionStorage(미니앱, 기기별) */
+var cartSort = 'added';
+function cartSortStorage(){
+  try{ return CART_SORT_PERSIST === 'session' ? window.sessionStorage : window.localStorage; }catch(e){ return null; }
+}
+function normCartSort(v){ return (v === 'name' || v === 'cat') ? v : 'added'; }
+function loadCartSort(){
+  try{ var st = cartSortStorage(); return st ? normCartSort(st.getItem(CART_SORT_KEY)) : 'added'; }catch(e){ return 'added'; }
+}
+function saveCartSort(){
+  try{ var st = cartSortStorage(); if(st) st.setItem(CART_SORT_KEY, cartSort); }catch(e){}
+}
+function cartCodeCompare(a, b){ return a < b ? -1 : a > b ? 1 : 0; }
+function cartSortEntries(){
+  var arr = [];
+  cart.forEach(function(line, code){
+    var it = BY_CODE.get(code);
+    if(it) arr.push({ code: code, it: it, line: line });
+  });
+  if(cartSort === 'name'){
+    arr.sort(function(a, b){
+      return String(a.it.name || '').localeCompare(String(b.it.name || ''), 'ko') ||
+             String(a.it.model || '').localeCompare(String(b.it.model || ''), 'ko') ||
+             cartCodeCompare(a.code, b.code);
+    });
+  } else if(cartSort === 'cat'){
+    arr.sort(function(a, b){
+      return String(a.it.cat || '').localeCompare(String(b.it.cat || ''), 'ko') ||
+             String(a.it.name || '').localeCompare(String(b.it.name || ''), 'ko') ||
+             String(a.it.model || '').localeCompare(String(b.it.model || ''), 'ko') ||
+             cartCodeCompare(a.code, b.code);
+    });
+  }
+  return arr;
+}
+function cartSortCatCounts(entries){
+  var m = {};
+  for(var i = 0; i < entries.length; i++){
+    var c = entries[i].it.cat || '';
+    m[c] = (m[c] || 0) + 1;
+  }
+  return m;
+}
+function syncCartSortUI(){
+  if(!cartSortEl) return;
+  var btns = cartSortEl.querySelectorAll('.sortbtn');
+  for(var i = 0; i < btns.length; i++){
+    var on = btns[i].getAttribute('data-sort') === cartSort;
+    btns[i].classList.toggle('active', on);
+    btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+}
 var vatIncluded = false;
 var discRate = 0;         // 전체 할인율 (%)
 var excluded = new Set();      // 제외한 카테고리
@@ -1340,6 +1420,7 @@ var brandSubEl = document.getElementById('brandSub');
 var syncBadgeEl = document.getElementById('syncBadge');
 var listEl = document.getElementById('list');
 var cartListEl = document.getElementById('cartlist');
+var cartSortEl = document.getElementById('cartSort');
 var qEl = document.getElementById('q');
 var qClearEl = document.getElementById('qclear');
 var makerToggleEl = document.getElementById('makerToggle');
@@ -2038,12 +2119,21 @@ function lineHTML(it, line){
 function renderCart(){
   var html = '';
   var n = 0;
-  cart.forEach(function(line, code){
-    var it = BY_CODE.get(code);
-    if(!it) return;
+  var entries = cartSortEntries();
+  var catCountsMap = cartSort === 'cat' ? cartSortCatCounts(entries) : null;
+  var prevCat = null;
+  for(var i = 0; i < entries.length; i++){
+    var e = entries[i];
     n += 1;
-    html += lineHTML(it, line);
-  });
+    if(catCountsMap){
+      var ck = e.it.cat || '';
+      if(ck !== prevCat){
+        prevCat = ck;
+        html += '<div class="cartgroup" data-sortgroup="cat"><span class="cg-name">' + esc(ck || '기타') + '</span><span class="cg-count">' + catCountsMap[ck] + '종</span></div>';
+      }
+    }
+    html += lineHTML(e.it, e.line);
+  }
   if(n === 0){
     cartListEl.innerHTML = '<div class="cartempty">아직 담긴 품목이 없어요.<br><span>품목 카드의 <b>담기</b>를 누르면 여기에 모여요.</span></div>';
   } else {
@@ -2053,6 +2143,8 @@ function renderCart(){
   document.getElementById('cartcount').textContent = '담은 품목 ' + n + '종';
   document.getElementById('clearBtn').hidden = !hasItems;
   document.getElementById('carthead').hidden = !hasItems;
+  if(cartSortEl) cartSortEl.hidden = !hasItems;
+  syncCartSortUI();
   document.getElementById('clearConfirm').hidden = true;
   copyBtnEl.disabled = !hasItems;
   reqLinkEl.setAttribute('aria-disabled', hasItems ? 'false' : 'true');
@@ -2193,10 +2285,8 @@ function setTab(t){
 /* ================= copy / quote text ================= */
 function quoteText(){
   var lines = [];
-  cart.forEach(function(line, code){
-    var it = BY_CODE.get(code);
-    if(it) lines.push({ it: it, line: line });
-  });
+  var entries = cartSortEntries();
+  for(var k = 0; k < entries.length; k++) lines.push({ it: entries[k].it, line: entries[k].line });
   if(!lines.length) return '';
   var d = new Date();
   var date = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
@@ -3144,6 +3234,19 @@ document.getElementById('clearOk').addEventListener('click', function(){
   renderCart();
 });
 
+if(cartSortEl){
+  cartSortEl.addEventListener('click', function(e){
+    var btn = e.target.closest ? e.target.closest('.sortbtn') : null;
+    if(!btn) return;
+    var m = normCartSort(btn.getAttribute('data-sort'));
+    if(m === cartSort) return;
+    cartSort = m;
+    saveCartSort();
+    syncCartSortUI();
+    renderCart();
+  });
+}
+
 copyBtnEl.addEventListener('click', function(){
   var text = quoteText();
   if(!text) return;
@@ -3240,6 +3343,7 @@ buildFilters();
 buildCatList();
 loadSavedQuotes();
 loadCart();
+cartSort = loadCartSort();
 syncVat();
 syncCatUI();
 syncMakerUI();
@@ -3255,7 +3359,7 @@ updateSyncUI();
 <script>
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function() {
-    navigator.serviceWorker.register('./sw.js?v=2').catch(function(){});
+    navigator.serviceWorker.register('./sw.js?v=3').catch(function(){});
   });
 }
 </script>
